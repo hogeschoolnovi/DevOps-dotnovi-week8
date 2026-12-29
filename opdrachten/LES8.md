@@ -320,3 +320,158 @@ Geef de nieuwe revision even de tijd om actief te worden als je nog het oude res
 
 Laat de databaseserver draaien wanneer je direct verdergaat met praktijk B. Als je tussentijds voor langere tijd stopt, stop dan ook de databaseserver via de Azure Portal.
 
+---
+
+## Praktijk B – Betrouwbaarheid en foutanalyse (25 minuten)
+
+Je hebt dotNOVI nu volledig werkend in Azure, inclusief een PostgreSQL-database. Je gaat onderzoeken wat er met de opgeslagen gegevens gebeurt tijdens een nieuwe deployment en hoe de applicatie reageert wanneer de databaseverbinding wegvalt.
+
+### B1 – Test de persistentie van gegevens
+
+Een belangrijk uitgangspunt bij gecontaineriseerde applicaties is dat de levenscyclus van de applicatie en die van de opgeslagen gegevens onafhankelijk van elkaar zijn.
+
+Je gaat controleren of dit ook geldt voor jouw dotNOVI-deployment.
+
+#### Stap 1 – Maak een notitie aan
+
+Open Azure Cloud Shell in PowerShell en stel de volgende variabele in met de Application URL van jouw Container App (zonder afsluitende slash):
+
+```powershell
+$appUrl = "https://JOUW-CONTAINER-APP-URL"
+```
+
+Maak vervolgens via de API van dotNOVI een nieuwe notitie aan:
+
+```powershell
+$note = Invoke-RestMethod `
+    -Uri "$appUrl/api/notes" `
+    -Method Post `
+    -ContentType "application/json" `
+    -Body (@{
+        title = "Persistentietest"
+        content = "Deze notitie moet behouden blijven na een nieuwe deployment."
+    } | ConvertTo-Json)
+
+$note
+```
+
+Met dit commando verstuur je een HTTP POST-request naar de API van dotNOVI. De titel en de inhoud van de notitie worden als JSON meegestuurd. De API slaat de notitie vervolgens op in PostgreSQL en retourneert de aangemaakte notitie.
+
+Noteer het ID van de notitie.
+
+#### Stap 2 – Voer een nieuwe deployment uit
+
+Open het endpoint `/version` in je browser en noteer de huidige commit-SHA van de gedeployde applicatie.
+
+1. Open je eigen dotNOVI-repository in GitHub.
+2. Pas een stukje zichtbare tekst aan in `src/views/index.ejs`, bijvoorbeeld de welkomsttekst.
+3. Commit en push de wijziging naar de branch waarop je eerder automatische deployments hebt ingericht.
+4. Volg de uitvoering van je CI/CD-pipeline in GitHub Actions.
+5. Wacht tot de nieuwe deployment succesvol is afgerond.
+
+#### Stap 3 – Controleer het resultaat
+
+Controleer of:
+
+- De gewijzigde tekst zichtbaar is op de homepage van dotNOVI.
+- Het endpoint `/version` een nieuwe commit-SHA retourneert.
+- Het endpoint `/health/ready` nog steeds een succesvolle response geeft.
+- De eerder aangemaakte notitie nog aanwezig is met hetzelfde ID en dezelfde inhoud.
+
+Je kunt de notitie ook rechtstreeks opvragen via:
+
+```powershell
+Invoke-RestMethod -Uri "$appUrl/api/notes/$($note.id)"
+```
+
+**Reflectievragen:**
+
+- Waarom blijft de notitie behouden terwijl de container wordt vervangen?
+- Wat zou er met de notitie kunnen gebeuren als we deze uitsluitend in het bestandssysteem van de container hadden opgeslagen?
+- Waarom hoefde je de databaseverbinding niet opnieuw te configureren na de deployment?
+
+### B2 – Onderzoek een probleem met de databaseverbinding
+
+Een succesvolle deployment betekent niet automatisch dat alle onderdelen van een applicatie functioneren. Externe afhankelijkheden, zoals een database, kunnen bijvoorbeeld onbereikbaar worden.
+
+Je gaat bewust een configuratiefout introduceren en onderzoeken hoe je deze kunt herkennen en oplossen.
+
+#### Stap 1 – Introduceer een configuratiefout
+
+Open Azure Cloud Shell en voer het volgende commando uit. Gebruik de variabelen `$app` en `$rg` uit praktijk A.
+
+```powershell
+az containerapp update --name $app --resource-group $rg `
+    --set-env-vars "DATABASE_URL=postgresql://test:invalid@nonexistent.invalid:5432/dotnovi" `
+    --min-replicas 0 --max-replicas 1 `
+    --output none
+```
+
+Je vervangt hiermee tijdelijk de verwijzing naar de database-secret door een ongeldige connection string. De oorspronkelijke secret blijft behouden, zodat je de juiste configuratie straks eenvoudig kunt herstellen.
+
+**Denkvraag:** Wat verwacht je dat er gebeurt wanneer je de endpoints `/health/live` en `/health/ready` opvraagt? Leg je voorspelling uit voordat je verdergaat.
+
+#### Stap 2 – Onderzoek het probleem
+
+Wacht totdat de nieuwe revision actief is en open de volgende endpoints in je browser.
+
+| Endpoint | HTTP-statuscode | Response |
+| --- | --- | --- |
+| `/health/live` | ... | ... |
+| `/health/ready` | ... | ... |
+| `/api/notes` | ... | ... |
+
+Noteer de resultaten en vergelijk deze met je voorspelling.
+
+Bekijk vervolgens de logs van je Container App:
+
+```powershell
+az containerapp logs show --name $app --resource-group $rg --tail 30
+```
+
+Met `--tail 30` vraag je de laatste dertig logregels op. Hiermee kun je onderzoeken wat er binnen de applicatie gebeurt, in plaats van alleen naar de HTTP-response te kijken.
+
+Zoek in de logs naar een foutmelding die verklaart waarom de databaseverbinding niet werkt.
+
+Meer informatie: [Azure Container Apps – Logs bekijken](https://learn.microsoft.com/en-us/cli/azure/containerapp/logs).
+
+**Reflectievragen:**
+
+- Welke informatie geven de logs die je niet rechtstreeks uit de health checks kunt halen?
+- Waarom is het onvoldoende om alleen een liveness-check te gebruiken om te bepalen of een applicatie volledig functioneert?
+
+#### Stap 3 – Herstel de databaseverbinding
+
+Herstel de oorspronkelijke configuratie door `DATABASE_URL` opnieuw te laten verwijzen naar de bestaande secret:
+
+```powershell
+az containerapp update --name $app --resource-group $rg `
+    --set-env-vars "DATABASE_URL=secretref:database-url" `
+    --min-replicas 0 --max-replicas 1 `
+    --output none
+```
+
+Wacht totdat de nieuwe revision actief is en controleer of:
+
+- `/health/live` HTTP 200 retourneert.
+- `/health/ready` HTTP 200 retourneert.
+- De eerder aangemaakte notitie nog aanwezig is.
+
+### B3 – Afronden
+
+Nu je klaar bent met de opdracht, voorkom je onnodige kosten en netwerktoegang:
+
+1. Open je PostgreSQL-server in de Azure Portal.
+2. Ga naar **Networking**.
+3. Schakel **Allow public access from any Azure service within Azure to this server** uit en sla de wijziging op.
+4. [Stop de databaseserver](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/how-to-stop-server) via **Overview**.
+
+Je gegevens blijven behouden. Houd er rekening mee dat dotNOVI hierdoor tijdelijk geen databaseverbinding meer heeft. Wanneer je de database later opnieuw nodig hebt, start je de server en herstel je de benodigde firewallconfiguratie.
+
+### Definition of Done – Praktijk B
+
+- [ ] Je hebt aangetoond dat gegevens behouden blijven na een nieuwe deployment.
+- [ ] Je hebt onderzocht hoe de applicatie reageert op een ongeldige databaseverbinding.
+- [ ] Je hebt de oorzaak van het probleem teruggevonden in de logs.
+- [ ] Je hebt de oorspronkelijke databaseverbinding succesvol hersteld.
+- [ ] Je hebt de databaseserver gestopt en onnodige netwerktoegang verwijderd.
